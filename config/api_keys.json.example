@@ -1,0 +1,32 @@
+{
+  "gemini_api_key": "SUA_CHAVE_GEMINI_AQUI",
+  "os_system": "windows",
+  "assistant_name": "FRIDAY",
+  "user_name": "",
+  "user_address": "Senhor",
+  "voice_name": "Kore",
+  "ui_color": "#8a2be2",
+  "hud_style": "matrix",
+  "media_resolution": "high",
+  "wake_word_enabled": false,
+  "pokepet": {
+    "enabled": true,
+    "pokemon_id": 25,
+    "style": "bw",
+    "shiny": false,
+    "scale": 2.0,
+    "behavior": "roam_all",
+    "free_flight": false
+  },
+  "providers": {
+    "mode": "gemini",
+    "sidecar": "",
+    "sidecar_first": false,
+    "creds": {
+      "ollama": {
+        "base_url": "http://127.0.0.1:11434/v1",
+        "model": "llama3.1"
+      }
+    }
+  }
+}

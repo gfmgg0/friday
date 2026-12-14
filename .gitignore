@@ -29,17 +29,17 @@ memory/long_term.json
 memory/*.bak
 memory/*.db
 memory/*.sqlite3
-backups/
-models/
-lib/
+/backups/
+/models/
+/lib/
 
 # ── Python build noise ────────────────────────────────────────────────────────
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
-build/
-dist/
+/build/
+/dist/
 *.egg-info/
 .eggs/
 
@@ -61,6 +61,6 @@ desktop.ini
 
 # ── Runtime output ────────────────────────────────────────────────────────────
 *.log
-logs/
-downloads/
-screenshots/
+/logs/
+/downloads/
+/screenshots/

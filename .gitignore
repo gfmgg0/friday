@@ -35,7 +35,8 @@ memory/*.sqlite3
 
 # ── Python build noise ────────────────────────────────────────────────────────
 __pycache__/
-*.py[cod]
+*.py[co]
+*.pyd
 *$py.class
 *.so
 /build/
@@ -45,6 +46,9 @@ __pycache__/
 
 # ── Virtual environments ──────────────────────────────────────────────────────
 # .venv/ is intentionally tracked (portable runtime without caches)
+!.venv/**/*.pyd
+!.venv/**/*.so
+!.venv/Lib/site-packages/googleapiclient/discovery_cache/documents/*credentials*.json
 .venv/uv-cache/
 .venv/tmp/
 venv/

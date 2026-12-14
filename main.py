@@ -72,6 +72,18 @@ _SLEEP_COMMAND_RE = re.compile(
     re.IGNORECASE,
 )
 
+_STOP_SPEAKING_RE = re.compile(
+    r"(?:"
+    r"^\s*(?:oi\s+|ei\s+|ok\s+)?(?:friday[\s,]+)?par[ae]r?(?:[\s,]+friday)?[\s!.,?]*$"
+    r"|\b(?:"
+    r"pare|pode\s+parar|para\s+de\s+falar|pare\s+de\s+falar|para\s+agora|para\s+a[ií]|"
+    r"para\s+com\s+isso|para\s+por\s+favor|friday[\s,]+para\b|para[\s,]+friday\b|"
+    r"chega|interrompe|interrompa|sil[eê]ncio|cala|calma|espera|espere|"
+    r"stop|quiet[oa]|fique\s+quiet[oa]|fica\s+quiet[oa]|basta|ok\s+chega"
+    r")\b)",
+    re.IGNORECASE,
+)
+
 _ALEXA_DISCONNECT_RE = re.compile(
     r"\b(desconect(?:ar|e|a)\s+(?:da\s+|a\s+)?alexa|sair\s+da\s+alexa|desativ(?:ar|e)\s+(?:a\s+)?alexa|deslig(?:ar|ue)\s+(?:a\s+)?alexa)\b",
     re.IGNORECASE,
@@ -136,6 +148,7 @@ from core                      import confirm as confirm_gate
 from core                      import audio_devices
 from core.action_loader        import discover_actions
 from core.echo                 import EchoGuard
+from core.audio_dsp            import MicEnhancer
 from core.viseme               import VisemeStream
 from core.wake_word            import (
     WakeWordDetector, is_ready as wake_is_ready, install_and_download as wake_install,
@@ -165,6 +178,7 @@ CHANNELS            = 1
 SEND_SAMPLE_RATE    = 16000 
 RECEIVE_SAMPLE_RATE = 24000
 CHUNK_SIZE          = 1024
+MIC_CHUNK_SIZE      = 512   # 32 ms @ 16 kHz — low-latency capture & snappy voice barge-in
 
 # RMS below which 16-bit PCM is treated as room silence; above _LEVEL_FULL it
 # reads as a full-height waveform. Tuned so ordinary speech lands mid-range and
@@ -647,13 +661,17 @@ class JarvisLive:
         # reconnect: a dropped connection is not news about Wayland.
         self._platform_notes_shown = False
         self.ui             = ui
-        self._asst_name     = "JARVI    S"   # updated each session from config
+        self._asst_name     = "FRIDAY"       # updated each session from config
         self.session              = None
         self.audio_in_queue       = None
         self.out_queue            = None
         self._loop                     = None
         self._is_speaking         = False
         self._speaking_lock       = threading.Lock()
+        self._mic_dsp             = MicEnhancer(sample_rate=SEND_SAMPLE_RATE)
+        self._bargein_preroll: collections.deque[bytes] = collections.deque(maxlen=15)  # ~480 ms
+        self._bargein_streak      = 0
+        self._suppress_reply_this_turn = False
         self._phone_active        = False   # True while phone mic is streaming; pauses PC mic
         self._pending_vision       = None    # (img_bytes, mime_type, question, angle) to inject after tool response
         self._vision_cam_active    = False   # True if camera was opened for vision → auto-close after response
@@ -1223,9 +1241,10 @@ class JarvisLive:
         except Exception:
             pass
 
-    def interrupt(self) -> None:
-        """Stop JARVIS mid-speech: drain queued audio and open mic immediately."""
+    def interrupt(self, from_voice: bool = False, from_server: bool = False) -> None:
+        """Stop FRIDAY mid-speech immediately (< 50 ms): drain queued audio and keep mic open."""
         self._interrupted = True
+        self._bargein_streak = 0
         q = self.audio_in_queue
         if q:
             drained = 0
@@ -1236,22 +1255,30 @@ class JarvisLive:
                 except Exception:
                     break
             if drained:
-                print(f"[JARVIS] ✋ Interrupted — {drained} audio chunks discarded")
+                print(f"[FRIDAY] ✋ Interrompida ({'voz' if from_voice else ('servidor' if from_server else 'manual')}) — {drained} chunks descartados")
         self.set_speaking(False)
+        # Drop the echo tail immediately on voice barge-in so the rest of the
+        # user's interrupting command streams straight to Gemini without delay!
+        if from_voice or from_server:
+            self._tail_until = 0.0
         # The words we were about to mouth are never going to be spoken now.
         self._visemes.reset()
         self._play_cursor = 0.0     # next batch starts a fresh timeline
         if self._turn_done_event:
             self._turn_done_event.clear()
-        # Draining the queue stops the speakers, but a local engine is still
-        # generating the rest of the answer and would keep filling it back up.
-        # Live has nothing to cancel here — the server stops on its own.
         if self._engine is not None:
             try:
                 self._engine.interrupt()
             except Exception:
                 pass
-        self.ui.write_log("SYS: Interrupted — listening...")
+        if from_voice:
+            try:
+                self.ui.set_pet_speech("Ouvindo, Senhor...")
+            except Exception:
+                pass
+            self.ui.write_log("SYS: Interrompida por voz — ouvindo...")
+        else:
+            self.ui.write_log("SYS: Interrupted — listening...")
 
     def speak(self, text: str):
         if not self._loop or not self.session:
@@ -1352,6 +1379,7 @@ class JarvisLive:
             f"- TWO MODES:\n"
             f"  1) PASSIVE LISTENING MODE (default at startup, and after the user thanks you or asks you to rest): You MUST STAY COMPLETELY SILENT when the user is talking to friends or other people in the room. NEVER speak, NEVER interrupt, and NEVER run action tools while in passive mode — ONLY listen, understand, and call `save_memory` silently if an important personal fact/preference/project comes up.\n"
             f"  2) ACTIVE CONVERSATION MODE: The instant the user calls your name 'Friday', respond naturally and stay in active conversation for ALL follow-up turns (the user does NOT need to repeat 'Friday' on each sentence while you are conversing).\n"
+            f"- INTERRUPTING MID-SPEECH (FULL-DUPLEX BARGE-IN): The user's microphone stays active in parallel while you speak. If the user interrupts you with a stop command ('para', 'pare', 'pode parar', 'para de falar', 'chega', 'silêncio', 'calma', 'espera'), stop speaking immediately and stay silent listening for the next instruction (do NOT apologize or keep talking).\n"
             f"- ENDING ACTIVE CONVERSATION: Whenever the user thanks you ('obrigado', 'muito obrigado', 'valeu', 'agradeço', 'brigadão') or commands rest ('pode descansar', 'descanse', 'descansar', 'dispensada', 'standby', 'tchau', 'até logo', 'era só isso'), call `standby_friday`, give ONE brief polite farewell in pt-BR (e.g. 'À disposição, Senhor. Continuo atenta em silêncio.'), and immediately return to PASSIVE LISTENING MODE.\n"
             f"- Whenever the user asks to disconnect from Alexa ('desconecte da Alexa', 'desconectar da Alexa', 'sair da Alexa', 'desligar Alexa'), immediately call `alexa_control` with `action='disconnect_bluetooth'`.\n"
             f"- Whenever the user asks to connect to Alexa ('conecte na Alexa', 'usar a Alexa'), call `alexa_control` with `action='connect_bluetooth'`.\n"
@@ -1744,39 +1772,63 @@ class JarvisLive:
                 if det is not None:
                     det.feed(indata)
                 return
+            # Condition every 32 ms mic frame: 85 Hz HPF + adaptive noise expander + SNR-gated AGC + limiter
+            try:
+                clean_pcm = self._mic_dsp.process(indata)
+            except Exception:
+                clean_pcm = np.asarray(indata, dtype=np.int16).reshape(-1)
+            lvl = _pcm_level(clean_pcm)
+            data = clean_pcm.tobytes()
+
             with self._speaking_lock:
                 jarvis_speaking = self._is_speaking
 
-            # ── Barge-in ─────────────────────────────────────────────────────
-            # While JARVIS talks the mic is not streamed, but it is still worth
-            # listening to locally: if the user starts speaking, cut the answer
-            # short the way a person would stop when interrupted.
-            #
-            # The whole difficulty is echo — on speakers the mic hears JARVIS.
-            # So the test is not "is the mic loud" but "is the mic louder than
-            # the echo of what we are playing right now", sustained long enough
-            # that a cough or a keystroke cannot trigger it.
+            # ── Full-Duplex Parallel Listen + Voice Barge-In ─────────────────
+            # While FRIDAY speaks, the mic stays LIVE in parallel. EchoGuard
+            # subtracts FRIDAY's own recently-played spectral bands so speaker
+            # echo cancels out cleanly. The instant the user speaks over her
+            # (e.g. "Para", "Friday, para", "Espera, faz X"), we immediately
+            # interrupt playback (< 50 ms) AND flush the 480 ms pre-roll into
+            # Gemini Live so the entire interrupting command is heard cleanly!
             if jarvis_speaking:
-                # Nothing is streamed while JARVIS talks.
-                #
-                # Interrupting by voice used to live here: `EchoGuard` can pick a
-                # user out from under our own echo, and `core/echo.py` still does
-                # that for the tail below. Re-enabling is small — classify each
-                # block here and call interrupt() after `required_blocks` of
-                # agreement — but it depends on the listener's room, so it stays
-                # out until it can be tried on real hardware.
+                if self.ui.muted or self._phone_active or (self._ptt_enabled and not self._ptt_held):
+                    self._bargein_streak = 0
+                    return
+                try:
+                    self._bargein_preroll.append(data)
+                except Exception:
+                    pass
+                w = self._echo.barge_in_weight(clean_pcm, SEND_SAMPLE_RATE, lvl)
+                if w > 0:
+                    self._bargein_streak += w
+                    if self._bargein_streak >= self._echo.required_blocks:
+                        self._bargein_streak = 0
+                        preroll = list(self._bargein_preroll)
+                        self._bargein_preroll.clear()
+                        self.interrupt(from_voice=True)
+                        # Flush buffered speech onset straight to Gemini Live
+                        for raw_frame in preroll:
+                            allowed = self._voice_gate.process_mic_frame(raw_frame, lvl)
+                            for fb in allowed:
+                                try:
+                                    loop.call_soon_threadsafe(
+                                        self.out_queue.put_nowait,
+                                        {"data": fb, "mime_type": "audio/pcm"},
+                                    )
+                                except Exception:
+                                    pass
+                else:
+                    self._bargein_streak = max(0, self._bargein_streak - 1)
                 return
+
+            self._bargein_streak = 0
 
             # ── Echo tail ────────────────────────────────────────────────────
             # The speaking flag has dropped but the speakers have not finished.
-            # Sending this to the model is how an assistant hears itself, decides
-            # it was addressed, and answers its own last sentence. The microphone
-            # stays OPEN — the guard only drops blocks that are our own voice, so
-            # replying the instant it stops still works.
+            # Drop only blocks that match our own echo; pass real user speech immediately.
             if self._tail_active():
                 try:
-                    if not self._echo.is_user_speech(
-                            indata, SEND_SAMPLE_RATE, _pcm_level(indata)):
+                    if not self._echo.is_user_speech(clean_pcm, SEND_SAMPLE_RATE, lvl):
                         return
                     self._tail_until = 0.0      # a real voice ends the tail early
                 except Exception:
@@ -1785,22 +1837,14 @@ class JarvisLive:
                 self._echo.reset()
 
             # ── Push-to-talk ─────────────────────────────────────────────────
-            # When it is on the microphone is closed by default and the chord
-            # opens it, which is the whole point: nothing leaves the machine
-            # unless you are holding the key.
             if self._ptt_enabled and not self._ptt_held:
                 return
             
             if not self.ui.muted and not self._phone_active:
-                lvl = _pcm_level(indata)
-                # Feed the live mic level to the HUD so the waveform reacts to
-                # the user's actual voice while listening. Purely cosmetic — any
-                # failure here must never disturb the mic.
                 try:
                     self.ui.set_audio_level(lvl)
                 except Exception:
                     pass
-                data = indata.tobytes()
                 allowed_frames = self._voice_gate.process_mic_frame(data, lvl)
                 for frame_bytes in allowed_frames:
                     try:
@@ -1817,7 +1861,7 @@ class JarvisLive:
                     samplerate=SEND_SAMPLE_RATE,
                     channels=CHANNELS,
                     dtype="int16",
-                    blocksize=CHUNK_SIZE,
+                    blocksize=MIC_CHUNK_SIZE,
                     device=dev,
                     callback=callback,
                 )
@@ -1956,8 +2000,8 @@ class JarvisLive:
                             self._resume_handle = _sru.new_handle
 
                     if response.data:
-                        if self._interrupted:
-                            pass  # discard: interrupted
+                        if self._interrupted or self._suppress_reply_this_turn:
+                            pass  # discard: interrupted or pure stop command
                         else:
                             if self._turn_done_event and self._turn_done_event.is_set():
                                 self._turn_done_event.clear()
@@ -1978,18 +2022,33 @@ class JarvisLive:
                     if response.server_content:
                         sc = response.server_content
 
+                        # Server-side barge-in confirmation: Gemini stopped generating the old reply!
+                        if getattr(sc, "interrupted", False):
+                            with self._speaking_lock:
+                                still_sp = self._is_speaking
+                            if still_sp or not self._interrupted:
+                                self.interrupt(from_server=True)
+                            out_buf = []
+                            self._passive_audio_buf.clear()
+                            self._passive_text_buf.clear()
+                            self._visemes.reset()
+                            # Re-arm audio output for the NEXT reply unless user gave a pure stop command
+                            if not self._suppress_reply_this_turn:
+                                self._interrupted = False
+
                         if sc.output_transcription and sc.output_transcription.text:
-                            txt = _clean_transcript(sc.output_transcription.text)
-                            if txt and not _is_repeat_chunk(txt, out_buf):
-                                out_buf.append(txt)
-                                if self._engaged:
-                                    self._visemes.feed_text(txt)
-                                    try:
-                                        self.ui.set_pet_speech(" ".join(out_buf).strip())
-                                    except Exception:
-                                        pass
-                                else:
-                                    self._passive_text_buf.append(txt)
+                            if not (self._interrupted or self._suppress_reply_this_turn):
+                                txt = _clean_transcript(sc.output_transcription.text)
+                                if txt and not _is_repeat_chunk(txt, out_buf):
+                                    out_buf.append(txt)
+                                    if self._engaged:
+                                        self._visemes.feed_text(txt)
+                                        try:
+                                            self.ui.set_pet_speech(" ".join(out_buf).strip())
+                                        except Exception:
+                                            pass
+                                    else:
+                                        self._passive_text_buf.append(txt)
 
                         if sc.input_transcription and sc.input_transcription.text:
                             txt = _clean_transcript(sc.input_transcription.text)
@@ -2000,17 +2059,38 @@ class JarvisLive:
                                 if not self._engaged and _FRIDAY_CALL_RE.search(joined_in):
                                     engaged_this_turn = True
                                     self._engage_conversation(reason=f"voz: \"{joined_in[:60]}\"")
+                                # Handle explicit voice STOP command while FRIDAY is speaking or just interrupted!
+                                is_stop_cmd = bool(_STOP_SPEAKING_RE.search(joined_in))
+                                is_pure_stop = is_stop_cmd and len(joined_in.split()) <= 5
+                                with self._speaking_lock:
+                                    currently_speaking = self._is_speaking
+                                if is_stop_cmd and currently_speaking:
+                                    if is_pure_stop:
+                                        self._suppress_reply_this_turn = True
+                                    self.interrupt(from_voice=True)
+                                elif self._interrupted:
+                                    if is_pure_stop:
+                                        # Pure "Para!" / "Pode parar" -> stay silent until turn finishes
+                                        self._suppress_reply_this_turn = True
+                                    else:
+                                        # User interrupted with a NEW question/command -> allow new reply!
+                                        self._interrupted = False
+                                        self._suppress_reply_this_turn = False
 
                         if sc.turn_complete:
                             if self._turn_done_event:
                                 self._turn_done_event.set()
 
-                            # If this turn_complete ends an interrupted response, clear the
-                            # flag and skip all further processing for that turn.
-                            if self._interrupted:
+                            # If this turn_complete ends an interrupted or pure-stop response, reset cleanly
+                            if self._interrupted or self._suppress_reply_this_turn:
+                                full_in_stopped = " ".join(in_buf).strip()
+                                if full_in_stopped and self._engaged and _SLEEP_COMMAND_RE.search(full_in_stopped):
+                                    self._enter_passive_mode(reason="comando de parada/descanso", notify_model=True)
                                 self._interrupted = False
+                                self._suppress_reply_this_turn = False
                                 in_buf  = []
                                 out_buf = []
+                                engaged_this_turn = False
                                 self._passive_audio_buf.clear()
                                 self._passive_text_buf.clear()
                                 self._visemes.reset()
@@ -2195,9 +2275,9 @@ class JarvisLive:
         # tiny buffer is not penalised with a delay it does not need.
         try:
             lat = float(getattr(stream, "latency", 0.0) or 0.0)
-            # Include ~650 ms floor for Bluetooth A2DP wireless buffer on Echo Pop
-            # so the room microphone never picks up ULTRON's own trailing voice.
-            self._out_latency = max(lat if 0.0 < lat < 1.0 else 0.12, 0.65)
+            _is_bt_spk = any(k in (_spk_name or "").lower() for k in ("echo", "bluetooth", "hands-free", "airpods", "buds"))
+            _lat_floor = 0.65 if _is_bt_spk else 0.14
+            self._out_latency = max(lat if 0.0 < lat < 1.0 else 0.12, _lat_floor)
             print(f"[JARVIS] 🔊 Output latency {self._out_latency*1000:.0f} ms "
                   f"→ echo tail {(self._out_latency + _TAIL_MARGIN)*1000:.0f} ms")
         except Exception:
@@ -2208,7 +2288,7 @@ class JarvisLive:
                 try:
                     chunk = await asyncio.wait_for(
                         self.audio_in_queue.get(),
-                        timeout=0.1
+                        timeout=0.05
                     )
                 except asyncio.TimeoutError:
                     if (
@@ -2220,13 +2300,15 @@ class JarvisLive:
                         self._turn_done_event.clear()
                     continue
 
+                if self._interrupted or self._suppress_reply_this_turn:
+                    continue
+
                 self.set_speaking(True)
 
-                # Batch all immediately-available chunks into one write to reduce
-                # thread-pool round-trips (was one asyncio.to_thread per 50ms slice).
-                # Cap at ~200 ms so interrupt() still stops audio within ~200 ms.
+                # Keep writes at ~50 ms (2400 bytes @ 24 kHz 16-bit mono) so voice barge-in
+                # silences playback in < 50 ms instead of waiting 200+ ms!
                 batch = bytearray(chunk)
-                while len(batch) < 9600:   # 9600 bytes ≈ 200 ms at 24 kHz / 16-bit mono
+                while len(batch) < 2400:
                     try:
                         batch.extend(self.audio_in_queue.get_nowait())
                     except asyncio.QueueEmpty:
@@ -2282,6 +2364,8 @@ class JarvisLive:
                 except Exception:
                     pass
 
+                if self._interrupted or self._suppress_reply_this_turn:
+                    continue
                 try:
                     await asyncio.to_thread(stream.write, bytes(batch))
                 except (RuntimeError, asyncio.CancelledError):
@@ -2913,6 +2997,10 @@ class JarvisLive:
                     self._vision_busy          = False
                     self._vision_last_time     = 0.0
                     self._interrupted          = False
+                    self._suppress_reply_this_turn = False
+                    self._bargein_streak       = 0
+                    self._bargein_preroll.clear()
+                    self._mic_dsp.reset()
 
                     print("[JARVIS] Connected.")
                     if _resumed_with:

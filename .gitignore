@@ -44,7 +44,9 @@ dist/
 .eggs/
 
 # ── Virtual environments ──────────────────────────────────────────────────────
-.venv/
+# .venv/ is intentionally tracked (portable runtime without caches)
+.venv/uv-cache/
+.venv/tmp/
 venv/
 env/
 ENV/

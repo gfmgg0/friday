@@ -84,13 +84,13 @@ _HEAD_MULT = 1.15     # ...with this much headroom above it
 # so a level test can never be passed. Time can: echo wobbles around its median
 # while a person talking holds above it, so such rooms hold the evidence longer.
 _UNRELIABLE_FLOOR = 0.22
-_BLOCKS_NORMAL = 5    # ~320 ms of sustained evidence
-_BLOCKS_NOISY = 12    # ~770 ms when the room is this hard
+_BLOCKS_NORMAL = 4    # ~128 ms of sustained evidence at 32 ms frames
+_BLOCKS_NOISY = 7     # ~224 ms when the room has loud open-speaker echo
 
 _FLOOR_WINDOW = 60    # blocks kept to characterise the room's echo
 _FLOOR_Q = 35         # percentile taken as "typical echo here"
-_WARMUP = 16          # blocks (~1 s) of listening before judging anyone
-_RELEARN_RUN = 28     # a 'voice' lasting this long means the room changed
+_WARMUP = 12          # blocks (~384 ms) of listening before judging anyone
+_RELEARN_RUN = 36     # a 'voice' lasting this long means the room changed
 
 
 def band_energies(pcm, sr: int) -> np.ndarray:
@@ -236,6 +236,7 @@ class EchoGuard:
                 if ratio < best_res:
                     best_res, best_level = ratio, ref_level
             self._last_sim = 1.0 - best_res
+            self._last_expected = best_level * self._gain
 
             # Nothing in the window explained it at all — that is not our sound.
             if best_level <= 0.0:
@@ -286,3 +287,18 @@ class EchoGuard:
             return False
         except Exception:
             return False      # any doubt: do not interrupt
+
+    def barge_in_weight(self, pcm, sr: int, level: float,
+                        when: float | None = None) -> int:
+        """Score one 32 ms mic block during playback for full-duplex barge-in.
+
+        Returns:
+          0 — echo or silence (ignore)
+          1 — distinct user voice detected over playback
+          2 — clearly louder distinct user voice (fast-track interruption)
+        """
+        if not self.is_user_speech(pcm, sr, level, when=when):
+            return 0
+        if self.calibrated and level > max(0.24, self._last_expected * 1.80):
+            return 2
+        return 1
